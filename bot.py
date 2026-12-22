@@ -37,9 +37,26 @@ ITEMS = {
     "neon": (100, "Скин «Неоновый квартал»", "Скин для Casinaka 47, навсегда. На шансы не влияет"),
     "magma": (150, "Скин «Магма»", "Скин для Casinaka 47, навсегда. На шансы не влияет"),
     "void": (250, "Скин «Затмение»", "Скин для Casinaka 47, навсегда. На шансы не влияет"),
+    "titan": (75, "Кейс «Титан»", "Случайный скин или нож без повторов. Шансы: розовый 70%, красный 25%, нож 5%"),
+    "legend": (150, "Кейс «Легенда»", "Случайный красный скин или нож без повторов. Шансы: красный 75%, нож 25%"),
     "tip10": (10, "Чаевые автору", "Спасибо за поддержку игры!"),
     "tip50": (50, "Чаевые автору", "Спасибо за поддержку игры!"),
     "tip200": (200, "Чаевые автору", "Спасибо за поддержку игры!"),
+}
+
+# Состав кейсов за звёзды: предмет, название, вес. Должно совпадать с CASES в index.html.
+CASES = {
+    "titan": [
+        ("pistol_holo", "Пистолет «Голограмма»", 70 / 3), ("smg_holo", "ПП «Голограмма»", 70 / 3),
+        ("sniper_neon", "Снайперка «Неоновый квартал»", 70 / 3),
+        ("rifle_gold", "Винтовка «Золото»", 12.5), ("sniper_holo", "Снайперка «Голограмма»", 12.5),
+        ("claw_magma", "Коготь «Магма»", 5),
+    ],
+    "legend": [
+        ("sniper_gold", "Снайперка «Золото»", 25), ("pistol_gold", "Пистолет «Золото»", 25), ("smg_magma", "ПП «Магма»", 25),
+        ("knife_gold", "Нож «Золото»", 6.25), ("claw_void", "Коготь «Затмение»", 6.25),
+        ("fly_holo", "Бабочка «Голограмма»", 6.25), ("knife_holo", "Нож «Голограмма»", 6.25),
+    ],
 }
 
 TERMS = (
@@ -47,6 +64,7 @@ TERMS = (
     "• Только для 18+. Игра идёт на виртуальные фишки.\n"
     "• Фишки бесплатные: их нельзя купить, продать, вывести или обменять на деньги и подарки.\n"
     "• За звёзды продаются только скины, они остаются навсегда и не влияют на шансы. Продать, передать или обменять их нельзя.\n"
+    "• Кейсы за звёзды дают случайный предмет без повторов, шансы показаны в игре до покупки. Фишками и деньгами предметы не обмениваются.\n"
     "• Чаевые добровольные и ничего не открывают в игре.\n"
     "• Если покупка не пришла или куплена по ошибке, напиши: /paysupport и опиши проблему.\n"
     "• За покупки отвечает автор бота. Поддержка Telegram с ними не поможет."
@@ -57,6 +75,7 @@ TERMS = (
 owned: dict[int, set] = {}
 players: dict[int, dict] = {}
 paid_ids: set = set()
+dropped: dict[int, set] = {}  # всё, что выпадало из кейсов за звёзды, даже если платёж потом вернули
 state = {"username": "", "restored": False, "stars": 0}
 http: ClientSession
 restore_lock = asyncio.Lock()
@@ -84,6 +103,24 @@ def parse_payload(payload):
     return (item, int(uid)) if item in ITEMS and uid.isdigit() else (None, 0)
 
 
+def pool_of(case, uid):
+    return [x for x in CASES[case] if x[0] not in dropped.get(uid, ())]
+
+
+def roll(case, uid, tid):
+    """Выбирает предмет по номеру платежа: после перезапуска получится тот же самый."""
+    pool = pool_of(case, uid)
+    if not pool:
+        return None
+    x = int.from_bytes(hashlib.sha256(("case" + tid).encode()).digest()[:8], "big") / 2**64 * sum(p[2] for p in pool)
+    for p in pool:
+        x -= p[2]
+        if x < 0:
+            break
+    dropped.setdefault(uid, set()).add(p[0])
+    return p
+
+
 async def restore():
     """Собирает покупки заново из истории звёзд бота."""
     async with restore_lock:
@@ -103,11 +140,17 @@ async def restore():
                 break
             offset += 100
         for tid, (item, uid, amount) in paid.items():
-            if tid in refunded or tid in paid_ids:
+            if tid in paid_ids:
+                continue
+            got = roll(item, uid, tid) if item in CASES else None
+            if tid in refunded:
                 continue
             paid_ids.add(tid)
             state["stars"] += amount
-            if not item.startswith("tip"):
+            if item in CASES:
+                if got:
+                    owned.setdefault(uid, set()).add(got[0])
+            elif not item.startswith("tip"):
                 owned.setdefault(uid, set()).add(item)
         state["restored"] = True
         log.info("восстановлено покупок: %s", len(paid_ids))
@@ -174,7 +217,7 @@ async def api_buy(request):
     item = body.get("item")
     if not isinstance(item, str) or item not in ITEMS:
         raise web.HTTPBadRequest()
-    if item in owned.get(user["id"], ()):
+    if item in owned.get(user["id"], ()) or (item in CASES and not pool_of(item, user["id"])):
         raise web.HTTPConflict()
     price, title, text = ITEMS[item]
     link = await tg(
@@ -191,6 +234,8 @@ async def on_checkout(q):
         error = "Счёт устарел. Открой магазин в игре ещё раз."
     elif item in owned.get(uid, ()):
         error = "Это уже куплено."
+    elif item in CASES and not pool_of(item, uid):
+        error = "Ты уже собрал всё из этого кейса."
     if error:
         await tg("answerPreCheckoutQuery", pre_checkout_query_id=q["id"], ok=False, error_message=error)
     else:
@@ -205,9 +250,12 @@ async def on_paid(msg):
         return
     paid_ids.add(tid)
     state["stars"] += pay["total_amount"]
-    if not item.startswith("tip"):
+    got = roll(item, uid, tid) if item in CASES else None
+    if got:
+        owned.setdefault(uid, set()).add(got[0])
+    elif item not in CASES and not item.startswith("tip"):
         owned.setdefault(uid, set()).add(item)
-    await say(msg["chat"]["id"], f"Спасибо! {ITEMS[item][1]}: оплачено {pay['total_amount']} ⭐")
+    await say(msg["chat"]["id"], f"Спасибо! {ITEMS[item][1]}: оплачено {pay['total_amount']} ⭐" + (f"\nВыпало: {got[1]}" if got else ""))
     if ADMIN:
         await say(ADMIN, f"⭐ {pay['total_amount']} от {msg['from'].get('first_name')} ({uid})\n"
                          f"{ITEMS[item][1]}\nВернуть деньги:\n/refund {uid} {tid}")
@@ -224,7 +272,7 @@ async def on_message(msg):
     cmd, rest = cmd.split("@")[0].lower(), rest.strip()
 
     if cmd == "/start":
-        await say(chat, "Casinaka 47: блэкджек, покер, полёт, плинко и дорога.\n"
+        await say(chat, "Casinaka 47: дурак, покер, блэкджек, полёт, плинко, дорога и кейсы.\n"
                         "Игра на бесплатные фишки, выиграть деньги нельзя. 18+",
                   reply_markup={"inline_keyboard": [[{"text": "Играть", "web_app": {"url": URL + "/"}}]]})
     elif cmd == "/terms":
@@ -255,7 +303,7 @@ async def on_message(msg):
             except Exception as e:
                 return await say(chat, f"Не получилось: {e}")
             # пересобираем покупки, чтобы возвращённый товар закрылся
-            owned.clear(); paid_ids.clear(); state.update(restored=False, stars=0)
+            owned.clear(); paid_ids.clear(); dropped.clear(); state.update(restored=False, stars=0)
             await say(chat, "Звёзды возвращены")
 
 
